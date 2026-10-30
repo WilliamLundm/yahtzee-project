@@ -1,1 +1,1 @@
-# csce642-deep-rl
+# Yahtzee-project
