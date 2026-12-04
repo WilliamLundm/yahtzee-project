@@ -7,35 +7,15 @@
 # The core code base was developed by Guni Sharon (guni@tamu.edu).
 
 solvers = [
-    "random",
-    "mc",
-    "td0",
-    "nstep",
-    "lq",
+    "dqn",
 ]
 
 
 def get_solver_class(name):
     if name == solvers[0]:
-        from Solvers.Random_Walk import RandomWalk
+        from Solvers.DQN import DQN
 
-        return RandomWalk
-    elif name == solvers[1]:
-        from Solvers.Monte_Carlo import MonteCarlo
-
-        return MonteCarlo
-    elif name == solvers[2]:
-        from Solvers.TD_Zero import TDZero
-
-        return TDZero
-    elif name == solvers[3]:
-        from Solvers.N_Step_TD import NStepTD
-
-        return NStepTD
-    elif name == solvers[4]:
-        from Solvers.Linear_Q import LinearQ
-
-        return LinearQ
+        return DQN
     else:
         assert False, "unknown solver name {}. solver must be from {}".format(
             name, str(solvers)

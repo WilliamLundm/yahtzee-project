@@ -9,9 +9,6 @@ numpy>=1.26
 pandas>=2.1
 matplotlib>=3.8
 
-# Used by the function approximation solvers (TODO). The state space is far too
-# large for a tabular value function.
+# Used by the neural network solvers. The state space is far too large for a
+# tabular value function.
 torch>=2.6.0
-
-# Used to run tests/
-pytest>=8.0

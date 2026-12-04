@@ -32,6 +32,7 @@ CATEGORY_NAMES = [
     "Chance",
 ]
 CATEGORY_MAX = [5, 10, 15, 20, 25, 30, 30, 30, 25, 30, 40, 50, 30]
+NUM_FEATURES = 74  # Length of encode_state()
 
 FULL_HOUSE_SCORE = 25
 SMALL_STRAIGHT_SCORE = 30
@@ -108,6 +109,48 @@ def compute_action_mask(obs):
     return mask
 
 
+def encode_state(obs, upper_threshold=63):
+    """
+    Feature vector phi(s) of an observation, for neural network solvers. This is
+    the best representation from Pape 2025 (arXiv:2601.00007), sections 4.2 and 5.2:
+
+        30  one-hot of each sorted die
+         6  count of each face, divided by 5
+        13  closed scorecard slots (u(c))
+         1  upper total / threshold, clamped to 1 (bonus progress)
+         1  filled slots / 12 (game progress)
+         3  one-hot of the roll
+         1  Joker active
+         6  entering the dice in this open upper slot reaches the bonus (lock-in)
+        13  what the dice score in each open slot, divided by that slot's maximum
+
+    The paper names the last feature but does not define it, so its form is ours.
+    """
+    dice = obs[DICE_SLICE]
+    scorecard = obs[SCORECARD_SLICE]
+    closed = scorecard != BLANK
+    joker = is_joker(dice, scorecard)
+    potential = np.array(
+        [score_category(dice, c, joker) for c in range(NUM_CATEGORIES)]
+    )
+    upper_total = scorecard[: SIXES + 1][closed[: SIXES + 1]].sum()
+    lock_in = (upper_total + potential[: SIXES + 1] >= upper_threshold) & ~closed[: SIXES + 1]
+    return np.concatenate(
+        (
+            np.eye(6)[dice - 1].ravel(),
+            np.bincount(dice, minlength=7)[1:] / NUM_DICE,
+            closed,
+            [min(upper_total / upper_threshold, 1)],
+            [closed.sum() / 12],
+            np.eye(MAX_ROLLS)[obs[ROLL_INDEX] - 1],
+            [joker],
+            lock_in,
+            potential / CATEGORY_MAX * ~closed,
+        ),
+        dtype=np.float32,
+    )
+
+
 class YahtzeeEnv(gym.Env):
     """Single player Yahtzee under the official rules
     A game is 13 rounds. Each round starts with all five dice rolled. The player
@@ -145,6 +188,10 @@ class YahtzeeEnv(gym.Env):
 
     upper_threshold and upper_bonus can be changed to study how the distance to
     the bonus affects learning. 63 and 35 are the official values.
+
+    reset(options={"scorecard": [...]}) starts a game from a partly filled
+    scorecard instead of an empty one. The score then starts at the points
+    already on it, plus the upper bonus if it is already reached.
     """
 
     metadata = {"render_modes": ["human", "ansi"]}
@@ -175,6 +222,15 @@ class YahtzeeEnv(gym.Env):
         self.scorecard = np.full(NUM_CATEGORIES, BLANK, dtype=np.int64)
         self.score = 0
         self.yahtzee_bonuses = 0
+        if options and options.get("scorecard") is not None:
+            # Start mid-game, at the first roll of a round (curriculum learning)
+            scorecard = np.asarray(options["scorecard"], dtype=np.int64)
+            if scorecard.shape != (NUM_CATEGORIES,) or not (scorecard == BLANK).any():
+                raise ValueError("scorecard must have 13 slots, at least one blank")
+            self.scorecard = scorecard.copy()
+            self.score = int(scorecard[scorecard != BLANK].sum())
+            if self.upper_total() >= self.upper_threshold:
+                self.score += self.upper_bonus
         self._start_round()
         if self.render_mode == "human":
             self.render()

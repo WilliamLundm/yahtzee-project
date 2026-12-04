@@ -11,11 +11,16 @@ import sys
 import os
 import random
 import numpy as np
+import torch
 
 from lib import plotting
 from Solvers.Abstract_Solver import AbstractSolver, Statistics
 import Solvers.Available_solvers as avs
 from lib.envs.yahtzee import YahtzeeEnv
+
+# Fixed so that every run is evaluated the same way and results stay comparable
+EVAL_GAMES = 5000  # Greedy games after training
+EVAL_EVERY_GAMES = 500  # Greedy games at each --eval_every point during training
 
 
 def build_parser():
@@ -27,7 +32,7 @@ def build_parser():
         "--solver",
         dest="solver",
         type="string",
-        default="random",
+        default="dqn",
         help="Solver from " + str(avs.solvers),
     )
     parser.add_option(
@@ -101,7 +106,7 @@ def build_parser():
         "--n_steps",
         type="int",
         dest="n_steps",
-        default=5,
+        default=1,
         help="The n in n-step returns",
     )
     parser.add_option(
@@ -137,20 +142,116 @@ def build_parser():
         help="Size of batches to sample from the replay memory",
     )
     parser.add_option(
+        "-m",
+        "--replay",
+        type="int",
+        dest="replay_memory_size",
+        default=500000,
+        help="Size of the replay memory",
+    )
+    parser.add_option(
+        "-N",
+        "--update",
+        type="int",
+        dest="update_target_estimator_every",
+        default=2000,
+        help="Copy parameters from the Q estimator to the target estimator every N steps.",
+    )
+    parser.add_option(
+        "--curriculum",
+        dest="curriculum",
+        default=False,
+        action="store_true",
+        help="DQN: Reverse Curriculum Generation, start games close to the upper bonus",
+    )
+    parser.add_option(
+        "--her",
+        dest="her",
+        type="float",
+        default=0.0,
+        help="DQN: Hindsight Experience Replay, the probability of relabeling a game"
+        " that missed the upper bonus with the threshold it did reach",
+    )
+    parser.add_option(
+        "--her_goals",
+        dest="her_goals",
+        type="int",
+        default=1,
+        help="DQN: thresholds a relabeled game is stored with. The first is its final"
+        " upper total, the others are upper totals it reached earlier in the game",
+    )
+    parser.add_option(
+        "--her_play_goals",
+        dest="her_play_goals",
+        type="float",
+        default=0.0,
+        help="DQN: the probability that a training game is played towards a random"
+        " lower threshold (42 or more) instead of the real one",
+    )
+    parser.add_option(
+        "--double",
+        dest="double",
+        default=False,
+        action="store_true",
+        help="DQN: use Double DQN targets",
+    )
+    parser.add_option(
+        "--bonus_features",
+        dest="bonus_features",
+        default=False,
+        action="store_true",
+        help="DQN: extra inputs on how far the upper section is from par",
+    )
+    parser.add_option(
+        "--shaping",
+        dest="shaping",
+        type="float",
+        default=0.0,
+        help="DQN: weight of potential-based reward shaping towards the upper bonus",
+    )
+    parser.add_option(
+        "--bonus_value",
+        dest="bonus_value",
+        type="float",
+        default=None,
+        help="DQN: train as if the upper bonus were worth this many points",
+    )
+    parser.add_option(
+        "--lr_decay",
+        dest="lr_decay",
+        default=False,
+        action="store_true",
+        help="DQN: lower the learning rate to 5% over the second half of training",
+    )
+    parser.add_option(
+        "--layer_norm",
+        dest="layer_norm",
+        default=False,
+        action="store_true",
+        help="DQN: normalize the hidden layers of the Q-network",
+    )
+    parser.add_option(
+        "--eval_every",
+        type="int",
+        dest="eval_every",
+        default=0,
+        help="Play 500 greedy games every this many training games, for the figure"
+        " of the run. 0 turns it off.",
+    )
+    parser.add_option(
+        "--rudder",
+        dest="rudder",
+        default=False,
+        action="store_true",
+        help="DQN: Return Decomposition for Delayed Rewards (RUDDER)",
+    )
+    parser.add_option(
         "-u",
         "--upper_threshold",
         type="int",
         dest="upper_threshold",
         default=63,
         help="Upper section total needed for the upper bonus",
-    )
-    parser.add_option(
-        "-E",
-        "--eval_games",
-        type="int",
-        dest="eval_games",
-        default=1000,
-        help="Number of greedy games to evaluate after training",
     )
     parser.add_option(
         "--no-plots",
@@ -201,6 +302,7 @@ def main(options):
     if seed is not None:
         random.seed(seed)
         np.random.seed(seed)
+        torch.manual_seed(seed)
     env = getEnv(options.domain, options.upper_threshold)
     eval_env = getEnv(options.domain, options.upper_threshold)
     # Seed the dice once. Unlike the reference run.py, never pass a seed to
@@ -224,7 +326,8 @@ def main(options):
     stats = plotting.EpisodeStats(episode_lengths=[], episode_rewards=[])
 
     log_every = max(1, options.episodes // 20)
-    scores = []
+    scores, bonuses, yahtzees = [], [], []
+    evaluations = []  # (games trained, results of evaluate())
     with open(os.path.join(resultdir, options.outfile + ".csv"), "a+") as result_file:
         result_file.write("\n")
         for i_episode in range(options.episodes):
@@ -239,6 +342,15 @@ def main(options):
             stats.episode_rewards.append(solver.statistics[Statistics.Rewards.value])
             stats.episode_lengths.append(solver.statistics[Statistics.Steps.value])
             scores.append(solver.statistics[Statistics.Score.value])
+            bonuses.append(solver.statistics[Statistics.UpperBonus.value])
+            yahtzees.append(solver.statistics[Statistics.Yahtzees.value] > 0)
+            # The last game is covered by the larger evaluation after training
+            if (
+                options.eval_every
+                and (i_episode + 1) % options.eval_every == 0
+                and i_episode + 1 < options.episodes
+            ):
+                evaluations.append((i_episode + 1, solver.evaluate(EVAL_EVERY_GAMES)))
             if (i_episode + 1) % log_every == 0:
                 print(
                     f"Episode {i_episode+1}: "
@@ -248,12 +360,19 @@ def main(options):
                     f"(last {log_every} games)"
                 )
 
-    results = solver.evaluate(options.eval_games)
-    print(f"\nGreedy policy over {options.eval_games} games:")
+    results = solver.evaluate(EVAL_GAMES)
+    print(f"\nGreedy policy over {EVAL_GAMES} games:")
     print(f"  Mean score:       {results['mean_score']:.2f}")
     print(f"  Median score:     {results['median_score']:.2f}")
     print(f"  Upper bonus rate: {results['upper_bonus_rate']:.1%}")
     print(f"  Yahtzee rate:     {results['yahtzee_rate']:.1%}")
+
+    figure = os.path.join(resultdir, options.outfile + ".png")
+    evaluations.append((options.episodes, results))
+    plotting.save_run_figure(
+        figure, f"{solver} on {options.domain}", scores, bonuses, yahtzees, evaluations
+    )
+    print(f"\nFigure saved to {figure}")
 
     if not options.disable_plots:
         plotting.plot_episode_stats(stats, max(1, int(0.1 * options.episodes)), True)
